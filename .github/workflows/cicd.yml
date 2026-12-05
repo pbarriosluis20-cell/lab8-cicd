@@ -1,0 +1,85 @@
+name: CI/CD lab8
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: lab8-cicd
+  ECS_CLUSTER: lab8-cluster
+  ECS_SERVICE: lab8-svc
+  TASK_FAMILY: lab8-cicd
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar y probar
+        working-directory: app
+        run: |
+          pip install -r requirements.txt pytest
+          pytest -v
+
+  despliegue:
+    needs: pruebas
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login a AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login a Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: 1. Construir la imagen Docker y 2. subirla a ECR
+        id: imagen
+        run: |
+          IMAGEN="${{ steps.ecr.outputs.registry }}/$ECR_REPOSITORY:${GITHUB_SHA::7}"
+          docker build --build-arg APP_VERSION=${GITHUB_SHA::7} -t "$IMAGEN" app
+          docker push "$IMAGEN"
+          echo "imagen=$IMAGEN" >> "$GITHUB_OUTPUT"
+
+      - name: Preparar la nueva definicion de tarea
+        run: aws ecs describe-task-definition --task-definition $TASK_FAMILY --query taskDefinition > task-def.json
+
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-def.json
+          container-name: web
+          image: ${{ steps.imagen.outputs.imagen }}
+
+      - name: 3. Desplegar en Amazon ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          desired-count: 1
+          wait-for-service-stability: true
+
+      - name: Comprobar la app en su IP publica
+        run: |
+          TAREA=$(aws ecs list-tasks --cluster $ECS_CLUSTER --service-name $ECS_SERVICE --query 'taskArns[0]' --output text)
+          ENI=$(aws ecs describe-tasks --cluster $ECS_CLUSTER --tasks $TAREA \
+            --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value" --output text)
+          IP=$(aws ec2 describe-network-interfaces --network-interface-ids $ENI \
+            --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+          echo "URL publica: http://$IP:5000"
+          for i in $(seq 1 10); do curl -fsS "http://$IP:5000/" && break; sleep 5; done
+          echo "### App desplegada en http://$IP:5000" >> "$GITHUB_STEP_SUMMARY"

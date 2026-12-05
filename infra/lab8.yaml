@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Laboratorio Modulo 8 - CI/CD. ECR, red minima, ECS Fargate (sin balanceador) y rol
+  OIDC para que GitHub Actions construya, suba y despliegue la app automaticamente.
+
+Parameters:
+  GitHubOwner:
+    Type: String
+  GitHubRepo:
+    Type: String
+    Default: lab8-cicd
+  CreateGitHubOIDCProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  CrearOIDC: !Equals [!Ref CreateGitHubOIDCProvider, "true"]
+
+Resources:
+  # ---------- Registry ----------
+  Repositorio:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: lab8-cicd
+      EmptyOnDelete: true
+      ImageScanningConfiguration: { ScanOnPush: true }
+
+  # ---------- Red minima (sin NAT ni balanceador para no generar costo) ----------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.8.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: lab8-vpc }]
+  IGW:
+    Type: AWS::EC2::InternetGateway
+  AttachIGW:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref VPC, InternetGatewayId: !Ref IGW }
+  SubredPublica:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.8.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: lab8-publica }]
+  TablaRutas:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref VPC }
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: AttachIGW
+    Properties: { RouteTableId: !Ref TablaRutas, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IGW }
+  AsocRutas:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubredPublica, RouteTableId: !Ref TablaRutas }
+  SGApp:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Acceso HTTP al puerto 5000 de la app
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 5000, ToPort: 5000, CidrIp: 0.0.0.0/0 }
+
+  # ---------- ECS Fargate ----------
+  Logs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties: { LogGroupName: /ecs/lab8-cicd, RetentionInDays: 3 }
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: { ClusterName: lab8-cluster }
+  RolEjecucion:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+  DefinicionTarea:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: lab8-cicd
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !GetAtt RolEjecucion.Arn
+      ContainerDefinitions:
+        - Name: web
+          # imagen inicial: la reemplaza el pipeline en su primer despliegue
+          Image: !Sub "${Repositorio.RepositoryUri}:latest"
+          Essential: true
+          PortMappings: [{ ContainerPort: 5000 }]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+  Servicio:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: lab8-svc
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref DefinicionTarea
+      LaunchType: FARGATE
+      DesiredCount: 0 # empieza apagado: el pipeline lo enciende con la primera imagen
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref SubredPublica]
+          SecurityGroups: [!Ref SGApp]
+
+  # ---------- CI/CD: GitHub Actions entra con OIDC ----------
+  ProveedorOIDC:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CrearOIDC
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: [6938fd4d98bab03faadb97b34396831e3780aea1]
+  RolGitHub:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: lab8-github-actions
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CrearOIDC
+                - !Ref ProveedorOIDC
+                - !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main"
+                  - !Sub "repo:${GitHubOwner}@*/${GitHubRepo}@*:ref:refs/heads/main"
+      Policies:
+        - PolicyName: DesplegarLab8
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                Resource: !GetAtt Repositorio.Arn
+              - Effect: Allow
+                Action: [ecs:DescribeTaskDefinition, ecs:RegisterTaskDefinition, ecs:DescribeTasks, ecs:ListTasks, ec2:DescribeNetworkInterfaces]
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecs:UpdateService, ecs:DescribeServices]
+                Resource: !Ref Servicio
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt RolEjecucion.Arn
+
+Outputs:
+  RepositorioUri:
+    Value: !GetAtt Repositorio.RepositoryUri
+  RolGitHubActions:
+    Value: !GetAtt RolGitHub.Arn
